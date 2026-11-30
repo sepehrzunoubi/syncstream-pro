@@ -5,7 +5,7 @@
  * for a running sync.
  */
 
-import { type Banding, layout, type CellStyle, type Chart, type Rect, type Sheet, type Workbook } from "./model";
+import { type Banding, cellKey, hasContent, layout, type Cell, type CellStyle, type Chart, type Rect, type Sheet, type Workbook } from "./model";
 import { ASPECTS, hasAspect, type Aspect, type Step } from "./steps";
 
 /** Google Sheets' own defaults, before a sync has changed them */
@@ -14,12 +14,15 @@ export const SHEETS_ROW_PX = 21;
 export const SHEETS_COL_PX = 100;
 
 interface SheetTimeline {
+  baseline?: Sheet;
+  before?: (Cell | undefined)[];
   /** The step that makes the tab */
   createdAt: number;
   /** Per cell: the step that types it (Infinity: never typed) */
   typedAt: Float64Array;
   /** Per cell: the step that gives its text its runs or link */
   runsAt: Float64Array;
+  notesAt?: Float64Array;
   /** Per cell: [step, aspect index, style index] for every time a part of its look is set, in order */
   looks: (number[] | undefined)[];
   /** Per merge: the step that merges it */
@@ -51,11 +54,21 @@ export interface Timeline {
 
 const ASPECT_INDEX = new Map<Aspect, number>(ASPECTS.map((a, i) => [a, i]));
 
-export function buildTimeline(wb: Workbook, steps: readonly Step[]): Timeline {
-  const sheets: SheetTimeline[] = wb.sheets.map((s) => ({
-    createdAt: Infinity, typedAt: new Float64Array(s.cells.length).fill(Infinity), runsAt: new Float64Array(s.cells.length).fill(Infinity),
-    looks: new Array(s.cells.length), mergedAt: s.merges.map(() => Infinity), sizes: [], gridlinesAt: Infinity, freezeAt: Infinity, tabAt: Infinity, hiddenAt: Infinity, sizeAt: Infinity, filterAt: Infinity, groupsAt: Infinity, conditionalAt: Infinity, chartAt: (s.charts ?? []).map(() => Infinity), bandingAt: (s.banding ?? []).map(() => Infinity), focus: new Map(),
-  }));
+export function buildTimeline(wb: Workbook, steps: readonly Step[], baseline?: Workbook): Timeline {
+  const sheets: SheetTimeline[] = wb.sheets.map((s, index) => {
+    const base = baseline?.sheets[index];
+    const initial = base ? -1 : Infinity;
+    const byAddress = base && new Map(base.cells.map((cell) => [cellKey(cell.r, cell.c), cell]));
+    return {
+      baseline: base, before: byAddress && s.cells.map((cell) => byAddress.get(cellKey(cell.r, cell.c))),
+      createdAt: initial, typedAt: new Float64Array(s.cells.length).fill(Infinity), runsAt: new Float64Array(s.cells.length).fill(Infinity),
+      notesAt: baseline ? new Float64Array(s.cells.length).fill(Infinity) : undefined,
+      looks: new Array(s.cells.length), mergedAt: s.merges.map(() => initial), sizes: [],
+      gridlinesAt: base?.hideGridlines ? -1 : Infinity, freezeAt: initial, tabAt: initial, hiddenAt: base?.hidden ? -1 : Infinity,
+      sizeAt: initial, filterAt: initial, groupsAt: initial, conditionalAt: initial,
+      chartAt: (s.charts ?? []).map(() => initial), bandingAt: (s.banding ?? []).map(() => initial), focus: new Map(),
+    };
+  });
   // Cells by row, to find the ones a formatted range covers
   const rowsOf = wb.sheets.map((s) => {
     const rows = new Map<number, [number, number]>();
@@ -64,7 +77,7 @@ export function buildTimeline(wb: Workbook, steps: readonly Step[]): Timeline {
   });
   const mergeIndex = wb.sheets.map((s) => new Map(s.merges.map((m, i) => [m.join(), i])));
   const sheetOf = new Int32Array(steps.length).fill(-1);
-  let themeAt = Infinity;
+  let themeAt = baseline ? -1 : Infinity;
 
   const eachCell = (s: number, rect: Rect, fn: (i: number) => void) => {
     const sheet = wb.sheets[s];
@@ -93,7 +106,12 @@ export function buildTimeline(wb: Workbook, steps: readonly Step[]): Timeline {
         break;
       case "type": case "fill": case "paste": {
         const rects: Rect[] = [];
-        for (const i of step.cells) { t.typedAt[i] = Math.min(t.typedAt[i], k); const c = sheet.cells[i]; if (c) rects.push([c.r, c.c, c.r, c.c]); }
+        for (const i of step.cells) {
+          if (step.k !== "paste" || !step.notesOnly) t.typedAt[i] = Math.min(t.typedAt[i], k);
+          if (t.notesAt) t.notesAt[i] = Math.min(t.notesAt[i], k);
+          const c = sheet.cells[i];
+          if (c) rects.push([c.r, c.c, c.r, c.c]);
+        }
         t.focus.set(k, rects.length > 40 ? [[Math.min(...rects.map((r) => r[0])), Math.min(...rects.map((r) => r[1])), Math.max(...rects.map((r) => r[2])), Math.max(...rects.map((r) => r[3]))]] : rects);
         break;
       }
@@ -144,6 +162,8 @@ export interface SheetView {
   merges: Rect[];
   /** Whether cell `i` shows its value */
   typed(i: number): boolean;
+  /** The cell's contents at the current step, including template values. */
+  cellAt(i: number): Cell;
   /** Whether cell `i`'s text shows its runs and link */
   rich(i: number): boolean;
   /** Cell `i`'s look so far (undefined: plain) */
@@ -218,6 +238,7 @@ export function finalView(wb: Workbook, s: number): SheetView {
     cols: onScreen(fold(layout(sheet.colPx, sheet.colCount, sheet.defaultColPx, sheet.hiddenCols).sizes, sheet, "c")),
     defaultFont: wb.defaultFont, merges: sheet.merges,
     typed: () => true, rich: () => true,
+    cellAt: (i) => sheet.cells[i],
     styleOf: (i) => { const c = sheet.cells[i]; return c?.s ? wb.styles[c.s] : undefined; },
     focus: [], charts: sheet.charts ?? [], filter: sheet.filter, conditional: !!sheet.conditional?.length, banding: sheet.banding ?? [],
   };
@@ -228,8 +249,9 @@ export function viewAt(wb: Workbook, timeline: Timeline, done: number, s: number
   if (done >= timeline.steps) return finalView(wb, s);
   const sheet = wb.sheets[s];
   const t = timeline.sheets[s];
-  const rowSizes = new Array<number>(sheet.rowCount).fill(SHEETS_ROW_PX);
-  const colSizes = new Array<number>(sheet.colCount).fill(SHEETS_COL_PX);
+  const base = t.baseline;
+  const rowSizes = base ? layout(base.rowPx, sheet.rowCount, base.defaultRowPx, base.hiddenRows).sizes : new Array<number>(sheet.rowCount).fill(SHEETS_ROW_PX);
+  const colSizes = base ? layout(base.colPx, sheet.colCount, base.defaultColPx, base.hiddenCols).sizes : new Array<number>(sheet.colCount).fill(SHEETS_COL_PX);
   for (const [k, d, from, to, px] of t.sizes) {
     if (k >= done) continue;
     const sizes = d === "r" ? rowSizes : colSizes;
@@ -244,14 +266,27 @@ export function viewAt(wb: Workbook, timeline: Timeline, done: number, s: number
     cols: onScreen(t.groupsAt < done ? fold(colSizes, sheet, "c") : colSizes),
     defaultFont: { family: timeline.themeAt < done ? wb.defaultFont.family : SHEETS_DEFAULT_FONT.family, size: t.sizeAt < done ? wb.defaultFont.size : SHEETS_DEFAULT_FONT.size },
     merges: sheet.merges.filter((_m, i) => t.mergedAt[i] < done),
-    typed: (i) => t.typedAt[i] < done,
-    rich: (i) => t.runsAt[i] < done,
+    typed: (i) => t.typedAt[i] < done || (t.before?.[i] != null && (hasContent(t.before[i]!) || !!t.before[i]?.spill)),
+    rich: (i) => t.runsAt[i] < done || (t.typedAt[i] >= done && !!(t.before?.[i]?.runs?.length || t.before?.[i]?.link)),
+    cellAt: (i) => {
+      const cell = sheet.cells[i];
+      if (!base) return cell.note && t.typedAt[i] >= done ? { ...cell, note: undefined } : cell;
+      const prior = t.before?.[i];
+      const shown = t.typedAt[i] < done || cell.spill ? cell : prior ?? cell;
+      const rich = t.runsAt[i] < done ? cell : prior;
+      return {
+        ...shown,
+        note: (t.notesAt?.[i] ?? Infinity) < done ? cell.note : prior?.note,
+        ...(rich ? { runs: rich.runs, link: rich.link } : {}),
+      };
+    },
     styleOf: (i) => {
       const looks = t.looks[i];
-      if (!looks) return undefined;
+      const before = t.before?.[i]?.s ?? 0;
+      if (!looks) return before ? wb.styles[before] : undefined;
       // The last value each part of the look was given before now
-      const picks = new Array<number>(ASPECTS.length).fill(0);
-      let any = false;
+      const picks = new Array<number>(ASPECTS.length).fill(before);
+      let any = !!before;
       for (let j = 0; j < looks.length; j += 3) { if (looks[j] >= done) break; picks[looks[j + 1]] = looks[j + 2]; any = true; }
       if (!any) return undefined;
       const key = picks.join();

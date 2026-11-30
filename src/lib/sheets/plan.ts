@@ -9,7 +9,7 @@
 import type { DripAction } from "../drip-engine";
 import { createRng, randomSeed, type Rng } from "../prng";
 import { typedText, type Workbook } from "./model";
-import { planSteps, type PlanSection } from "./order";
+import { planSteps, type PlanSection, type StepPlan } from "./order";
 import { stepLabel, type Step } from "./steps";
 
 /** Google allows 60 writes a minute per person: no step follows the one before it sooner than this */
@@ -46,6 +46,8 @@ export interface SheetPlanOptions {
   seed?: number;
   /** Breaks placed by hand, each before a section; they are part of the total time when one is asked for */
   breaks?: SheetBreak[];
+  /** Spend excess time across the edit intervals once the requested breaks are placed. */
+  spreadExtraTime?: boolean;
 }
 
 export interface SheetPlan {
@@ -65,6 +67,7 @@ export interface SheetPlan {
   seed: number;
   /** The sections before any time away was added: what a break's `section` counts in */
   sectionCount: number;
+  breaks: SheetBreak[];
 }
 
 interface Timing { floor: number; think: number }
@@ -106,10 +109,9 @@ function stepPlace(wb: Workbook, step: Step): [number, number, number] | null {
   return null;
 }
 
-export function buildSheetPlan(wb: Workbook, opts: SheetPlanOptions = {}): SheetPlan {
+export function buildSheetPlan(wb: Workbook, opts: SheetPlanOptions = {}, base: StepPlan = planSteps(wb)): SheetPlan {
   const seed = opts.seed ?? randomSeed();
   const rng = createRng(seed);
-  const base = planSteps(wb);
   const starts = new Set(base.sections.map((s) => s.at));
 
   const timings: Timing[] = [];
@@ -156,10 +158,10 @@ export function buildSheetPlan(wb: Workbook, opts: SheetPlanOptions = {}): Sheet
   if (away > 0) {
     const places = base.sections.map((s) => s.at).filter((at) => at > 0);
     const count = Math.min(places.length, Math.max(1, Math.min(12, Math.round(away / (20 * 60_000)) + 1)));
-    if (away < MIN_PAUSE_MS || !count) {
+    if (opts.spreadExtraTime || away < MIN_PAUSE_MS || !count) {
       // Too little to step away for: it is spent thinking
       scale = naturalMs > minMs ? 1 + away / (naturalMs - minMs) : 1;
-      if (naturalMs <= minMs && timings.length > 1) timings[timings.length - 1].floor += away;
+      if (naturalMs <= minMs && (timings.length > 1 || (opts.spreadExtraTime && timings.length))) timings[timings.length - 1].floor += away;
       away = 0;
     } else {
       const picked = rng.shuffle(places.slice()).slice(0, count).sort((a, b) => a - b);
@@ -178,12 +180,13 @@ export function buildSheetPlan(wb: Workbook, opts: SheetPlanOptions = {}): Sheet
   const actions: DripAction[] = [];
   const units: number[] = [];
   const moved = new Map<number, number>();
+  let breakIndex = 0;
   let totalMs = 0;
   base.steps.forEach((step, i) => {
     for (const [pause, activity] of [[breakAt.get(i), "On a break"], [awayAt.get(i), "Away from the sheet"]] as const) {
       if (!pause) continue;
       steps.push({ k: "pause" });
-      actions.push({ kind: "pause", text: "", delayMs: pause, activity });
+      actions.push({ kind: "pause", text: "", delayMs: pause, activity, ...(activity === "On a break" ? { breakIndex: breakIndex++ } : {}) });
       units.push(0);
       totalMs += pause;
     }
@@ -203,5 +206,5 @@ export function buildSheetPlan(wb: Workbook, opts: SheetPlanOptions = {}): Sheet
     last.delayMs = fixed;
   }
   const sections = base.sections.map((s) => ({ ...s, at: moved.get(s.at) ?? s.at }));
-  return { steps, sections, actions, units, totalUnits: units.reduce((a, b) => a + b, 0), totalMs, naturalMs, minMs, fitsTarget, seed, sectionCount: base.sections.length };
+  return { steps, sections, actions, units, totalUnits: units.reduce((a, b) => a + b, 0), totalMs, naturalMs, minMs, fitsTarget, seed, sectionCount: base.sections.length, breaks: opts.breaks ?? [] };
 }

@@ -6,6 +6,7 @@ import { ExternalLink, FileSpreadsheet, Upload } from "lucide-react";
 import type { PublicJob } from "@/lib/sync-store";
 import { cellName, typedText, workbookStats, type Workbook } from "@/lib/sheets/model";
 import { readXlsx, XlsxError } from "@/lib/sheets/xlsx";
+import { buildSheetComparePlan, compareWorkbooks, SheetCompareError } from "@/lib/sheets/compare";
 import { buildSheetPlan, type SheetPlan } from "@/lib/sheets/plan";
 import { activeSheet, buildTimeline, finalView, viewAt, type Timeline } from "@/lib/sheets/timeline";
 import type { PlanSection } from "@/lib/sheets/order";
@@ -21,9 +22,10 @@ import { SheetGrid, type GridSelection } from "./sheet-grid";
 import { workbookFonts } from "./display";
 import { DraftPanel, JobPanel, SyncList, type SheetSettings } from "./sheet-panels";
 import { clearDraft, loadDraft, saveDraft } from "./draft";
+import { uploadWorkbook } from "./upload";
 
 /** What a running sync is building, as /api/sheets/source gives it */
-interface JobSource { workbook: Workbook; steps: Step[]; sections: PlanSection[]; delays: number[]; totalMs: number; timeline: Timeline }
+interface JobSource { workbook: Workbook; baseline?: Workbook; steps: Step[]; sections: PlanSection[]; delays: number[]; totalMs: number; timeline: Timeline }
 
 export const sheetUrl = (id: string) => `https://docs.google.com/spreadsheets/d/${id}/edit`;
 const ACCEPT = ".xlsx,.xlsm,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -34,6 +36,10 @@ const PLAY_TICK_MS = 80;
 export function SheetsWorkspace({ user, onSignOut, onReauth }: { user: HeaderUser | null; onSignOut: () => void; onReauth: () => void }) {
   const [snack, setSnack] = useSnack();
   const [workbook, setWorkbook] = useState<Workbook | null>(null);
+  const [comparing, setComparing] = useState(false);
+  const [template, setTemplate] = useState<Workbook | null>(null);
+  const workbookFile = useRef<File | null>(null);
+  const templateFile = useRef<File | null>(null);
   const [name, setName] = useState("");
   const [reading, setReading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
@@ -50,22 +56,31 @@ export function SheetsWorkspace({ user, onSignOut, onReauth }: { user: HeaderUse
   const [sources, setSources] = useState<Record<string, JobSource | "missing">>({});
   const [busy, setBusy] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
+  const [createdTarget, setCreatedTarget] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const templateInput = useRef<HTMLInputElement>(null);
 
   // ── The workbook ──
-  const openFile = useCallback(async (file: File) => {
+  const openFile = useCallback(async (file: File, isTemplate = false) => {
     setFileError(null);
     setReading(true);
     try {
       const wb = await readXlsx(new Uint8Array(await file.arrayBuffer()), file.name);
-      setWorkbook(wb);
-      setName(wb.name);
+      if (isTemplate) {
+        templateFile.current = file;
+        setTemplate(wb);
+      } else {
+        workbookFile.current = file;
+        setWorkbook(wb);
+        setName(wb.name);
+      }
       setTab(Math.max(0, wb.sheets.findIndex((s) => !s.hidden)));
       setSelected({ r: 0, c: 0 });
       setStep(null);
       setPlaying(false);
       setFocusedJobId(null);
       setStartError(null);
+      setCreatedTarget(null);
       setSettings((s) => ({ ...s, seed: randomSeed(), breaks: [] }));
     } catch (err) {
       setFileError(err instanceof XlsxError ? err.message : "This file couldn't be read as an Excel workbook.");
@@ -74,6 +89,7 @@ export function SheetsWorkspace({ user, onSignOut, onReauth }: { user: HeaderUse
     }
   }, []);
   const pickFile = useCallback(() => fileInput.current?.click(), []);
+  const pickTemplate = useCallback(() => templateInput.current?.click(), []);
 
   // The workbook being prepared survives a reload, on this device
   const draftLoaded = useRef(false);
@@ -84,13 +100,26 @@ export function SheetsWorkspace({ user, onSignOut, onReauth }: { user: HeaderUse
     draftLoaded.current = true;
   }, []);
   useEffect(() => {
-    if (!draftLoaded.current) return;
+    if (!draftLoaded.current || comparing) return;
     const id = setTimeout(() => { if (workbook) saveDraft({ workbook, name, settings }); else clearDraft(); }, 400);
     return () => clearTimeout(id);
-  }, [workbook, name, settings]);
+  }, [workbook, name, settings, comparing]);
 
-  const plan = useMemo<SheetPlan | null>(() => (workbook ? buildSheetPlan(workbook, { targetMinutes: settings.targetMinutes, seed: settings.seed, breaks: settings.breaks }) : null), [workbook, settings.targetMinutes, settings.seed, settings.breaks]);
-  const timeline = useMemo(() => (workbook && plan ? buildTimeline(workbook, plan.steps) : null), [workbook, plan]);
+  const { comparison, compareError } = useMemo(() => {
+    if (!comparing || !template || !workbook) return { comparison: null, compareError: null };
+    try {
+      return { comparison: compareWorkbooks(template, workbook), compareError: null };
+    } catch (err) {
+      return { comparison: null, compareError: err instanceof SheetCompareError ? err.message : "These workbooks couldn't be compared." };
+    }
+  }, [comparing, template, workbook]);
+  const plan = useMemo<SheetPlan | null>(() => {
+    const opts = { targetMinutes: settings.targetMinutes, seed: settings.seed, breaks: settings.breaks };
+    if (comparing) return comparison?.steps.length ? buildSheetComparePlan(comparison, { ...opts, autoBreaks: settings.autoBreaks }) : null;
+    return workbook ? buildSheetPlan(workbook, opts) : null;
+  }, [workbook, comparing, comparison, settings.targetMinutes, settings.seed, settings.breaks, settings.autoBreaks]);
+  const targetBook = comparison?.workbook ?? workbook;
+  const timeline = useMemo(() => (targetBook && plan ? buildTimeline(targetBook, plan.steps, comparison?.baseline) : null), [targetBook, plan, comparison]);
   useEffect(() => { if (workbook) loadFonts(workbookFonts(workbook)); }, [workbook]);
 
   // ── Syncs ──
@@ -140,32 +169,51 @@ export function SheetsWorkspace({ user, onSignOut, onReauth }: { user: HeaderUse
       if (!res.ok) { setSources((s) => ({ ...s, [id]: "missing" })); return; }
       const data = (await res.json()) as Omit<JobSource, "timeline">;
       loadFonts(workbookFonts(data.workbook));
-      setSources((s) => ({ ...s, [id]: { ...data, timeline: buildTimeline(data.workbook, data.steps) } }));
+      setSources((s) => ({ ...s, [id]: { ...data, timeline: buildTimeline(data.workbook, data.steps, data.baseline) } }));
     }).catch(() => { if (!cancelled) setSources((s) => ({ ...s, [id]: "missing" })); });
     return () => { cancelled = true; };
   }, [focusedJob, sources]);
 
   const startSync = useCallback(async () => {
-    if (!workbook || !plan || busy) return;
+    if (!workbook || !targetBook || !plan || busy) return;
     setBusy(true);
     setStartError(null);
+    setCreatedTarget(null);
     const timeZone = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return undefined; } })();
-    const { ok, status, data } = await postJson<{ job?: PublicJob }>("/api/sheets/start", { workbook, name: name.trim() || workbook.name, targetMinutes: settings.targetMinutes, seed: plan.seed, startInMinutes: settings.startInMinutes, timeZone, breaks: settings.breaks });
+    const file = workbookFile.current;
+    const baseFile = templateFile.current;
+    let payload: { workbook?: Workbook; workbookId?: string; templateId?: string } = { workbook };
+    try {
+      // Sending the original file avoids expanding a compressed workbook into a large JSON request.
+      if (comparing) {
+        if (!file || !baseFile) throw new Error("Choose both original Excel files to start the comparison.");
+        const [workbookId, templateId] = await Promise.all([uploadWorkbook(file), uploadWorkbook(baseFile)]);
+        payload = { workbookId, templateId };
+      } else if (file && (file.size > 1_000_000 || new Blob([JSON.stringify(workbook)]).size > 3_900_000)) {
+        payload = { workbookId: await uploadWorkbook(file) };
+      }
+    } catch (err) {
+      setBusy(false);
+      setStartError(err instanceof Error ? err.message : "Couldn't upload the workbook.");
+      return;
+    }
+    const { ok, status, data } = await postJson<{ job?: PublicJob; documentId?: string }>("/api/sheets/start", { ...payload, name: name.trim() || workbook.name, targetMinutes: settings.targetMinutes, seed: plan.seed, startInMinutes: settings.startInMinutes, timeZone, breaks: settings.autoBreaks && comparing ? [] : settings.breaks, autoBreaks: comparing && settings.autoBreaks });
     setBusy(false);
     if (!ok || !data.job) {
+      if (typeof data.documentId === "string") setCreatedTarget(data.documentId);
       setStartError(status === 401 ? "Your Google sign-in expired. Reconnect your Google account from the account menu, then start again." : data.error ?? "Couldn't start the sync. Try again.");
       return;
     }
     const job = data.job;
     setJobs((list) => [job, ...list.filter((j) => j.id !== job.id)]);
-    setSources((s) => ({ ...s, [job.id]: { workbook, steps: plan.steps, sections: plan.sections, delays: plan.actions.map((a) => a.delayMs), totalMs: plan.totalMs, timeline: timeline ?? buildTimeline(workbook, plan.steps) } }));
+    setSources((s) => ({ ...s, [job.id]: { workbook: targetBook, baseline: comparison?.baseline, steps: plan.steps, sections: plan.sections, delays: plan.actions.map((a) => a.delayMs), totalMs: plan.totalMs, timeline: timeline ?? buildTimeline(targetBook, plan.steps, comparison?.baseline) } }));
     setFocusedJobId(job.id);
     setPlaying(false);
     setStep(null);
     // The next sync of this workbook gets a schedule of its own
     setSettings((s) => ({ ...s, startInMinutes: 0, seed: randomSeed() }));
     setSnack(settings.startInMinutes > 0 ? "Sync scheduled. It runs on our server, so you can close this tab." : "Sync started in a new Google Sheet. It keeps going if you close this tab.");
-  }, [workbook, plan, timeline, busy, name, settings, setSnack]);
+  }, [workbook, targetBook, plan, timeline, busy, name, settings, setSnack, comparing, comparison]);
 
   const jobAction = useCallback(async (action: "pause" | "resume" | "cancel", jobId: string) => {
     const { ok, data } = await postJson<{ job?: PublicJob }>(`/api/sync/${action}`, { jobId });
@@ -181,7 +229,7 @@ export function SheetsWorkspace({ user, onSignOut, onReauth }: { user: HeaderUse
 
   // ── What is on the page ──
   const live = focusedJob && source && source !== "missing" ? source : null;
-  const shownBook = focusedJob ? live?.workbook ?? null : workbook;
+  const shownBook = focusedJob ? live?.workbook ?? null : targetBook;
   const shownTimeline = focusedJob ? live?.timeline ?? null : timeline;
   const done = focusedJob ? (focusedJob.status === "done" ? Infinity : focusedJob.currentAction) : step ?? Infinity;
   const following = focusedJob ? isActive(focusedJob) : step != null;
@@ -193,6 +241,8 @@ export function SheetsWorkspace({ user, onSignOut, onReauth }: { user: HeaderUse
     if (!shownBook) return null;
     return shownTimeline && done < shownTimeline.steps ? viewAt(shownBook, shownTimeline, done, safeTab) : finalView(shownBook, safeTab);
   }, [shownBook, shownTimeline, done, safeTab]);
+  const baseline = comparing && !focusedJob ? comparison?.baseline : undefined;
+  const templateView = useMemo(() => baseline?.sheets[safeTab] ? finalView(baseline, safeTab) : null, [baseline, safeTab]);
   const tabs = useMemo(() => {
     if (!shownBook) return [];
     return shownBook.sheets.map((s, i) => {
@@ -226,7 +276,7 @@ export function SheetsWorkspace({ user, onSignOut, onReauth }: { user: HeaderUse
   const selectedCell = useMemo(() => {
     if (!view || !selected) return null;
     const i = view.sheet.cells.findIndex((c) => c.r === selected.r && c.c === selected.c);
-    return i >= 0 && view.typed(i) ? view.sheet.cells[i] : null;
+    return i >= 0 && view.typed(i) ? view.cellAt(i) : null;
   }, [view, selected]);
   const formulaText = selectedCell ? typedText(selectedCell) : "";
 
@@ -237,7 +287,16 @@ export function SheetsWorkspace({ user, onSignOut, onReauth }: { user: HeaderUse
     e.preventDefault();
     setDragging(false);
     const file = e.dataTransfer.files?.[0];
-    if (file) void openFile(file);
+    if (file && !reading && !busy) void openFile(file);
+  };
+  const changeMode = () => {
+    setComparing((value) => !value);
+    setStep(null);
+    setPlaying(false);
+    setFileError(null);
+    setStartError(null);
+    setCreatedTarget(null);
+    setSettings((s) => ({ ...s, breaks: [], autoBreaks: !comparing }));
   };
 
   if (!ready) {
@@ -248,18 +307,21 @@ export function SheetsWorkspace({ user, onSignOut, onReauth }: { user: HeaderUse
     );
   }
 
-  const stats = workbook ? workbookStats(workbook) : null;
+  const stats = targetBook ? workbookStats(targetBook) : null;
   const status = focusedJob
     ? statusLine(focusedJob).replace(/^Typing/, "Building").replace(/typed$/, "built")
     : reading ? "Reading the workbook"
+    : comparing ? "Start with the template and sync the differences into Google Sheets"
     : workbook ? "A new Google Sheet is made for it when the sync starts"
     : "Upload an Excel workbook to sync it into a new Google Sheet";
-  const canStart = !!workbook && !!plan && !busy && !reading;
+  const canStart = !!plan?.steps.length && !busy && !reading && (!comparing || !!workbookFile.current);
+  const targetId = focusedJob?.documentId ?? createdTarget;
 
   return (
     <MotionConfig reducedMotion="user">
       <div className="ss-workspace ss-icons-ready sx-workspace" onDragOver={(e) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } }} onDragLeave={(e) => { if (e.currentTarget === e.target) setDragging(false); }} onDrop={onDrop}>
         <input ref={fileInput} type="file" accept={ACCEPT} className="hidden" aria-label="Excel workbook" data-testid="sx-file" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void openFile(f); }} />
+        <input ref={templateInput} type="file" accept={ACCEPT} className="hidden" aria-label="Template workbook" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void openFile(f, true); }} />
         <header className="ss-header">
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src="/sync-icon.png" alt="" className="ss-header-logo" />
@@ -273,8 +335,8 @@ export function SheetsWorkspace({ user, onSignOut, onReauth }: { user: HeaderUse
                 <span className="ss-title ss-title-static"><span className="truncate">Sheets</span></span>
               )}
               <div className="ss-badges">
-                {focusedJob && (
-                  <a href={sheetUrl(focusedJob.documentId)} target="_blank" rel="noopener noreferrer" className="ss-badge" title="Open in Google Sheets" aria-label="Open in Google Sheets">
+                {targetId && (
+                  <a href={sheetUrl(targetId)} target="_blank" rel="noopener noreferrer" className="ss-badge" title="Open in Google Sheets" aria-label="Open in Google Sheets">
                     <ExternalLink className="h-[18px] w-[18px]" aria-hidden="true" />
                   </a>
                 )}
@@ -284,7 +346,8 @@ export function SheetsWorkspace({ user, onSignOut, onReauth }: { user: HeaderUse
           </div>
           <div className="ss-header-actions">
             <SectionSwitch active="sheets" />
-            {!focusedJob && workbook && (
+            {!focusedJob && <button type="button" className="ss-btn ss-btn-outlined" disabled={busy || reading} onClick={changeMode}>{comparing ? "Single workbook" : "Compare workbooks"}</button>}
+            {!focusedJob && workbook && !comparing && (
               <button className="ss-btn ss-btn-outlined ss-shrink-md" onClick={pickFile} disabled={reading} title="Upload another workbook" aria-label="Upload another workbook">
                 <Upload className="h-[18px] w-[18px]" aria-hidden="true" />
                 <span className="ss-shrink-label">Replace file</span>
@@ -311,9 +374,38 @@ export function SheetsWorkspace({ user, onSignOut, onReauth }: { user: HeaderUse
           <SyncList jobs={jobs} focusedJobId={focusedJobId} onFocus={setFocusedJobId} onDismiss={(id) => { void dismissJob(id); }} onNew={() => { setFocusedJobId(null); if (!workbook) pickFile(); }} hasDraft={!!workbook} draftName={name || workbook?.name || ""} />
 
           <main className="sx-stage" aria-busy={reading || undefined}>
-            {view && shownBook ? (
+            {comparing && !focusedJob && (
+              <section className="sx-compare-files" aria-label="Workbooks to compare">
+                {([{ label: "Template", file: template, choose: pickTemplate, isTemplate: true }, { label: "Completed", file: workbookFile.current ? workbook : null, choose: pickFile, isTemplate: false }]).map(({ label, file, choose, isTemplate }) => (
+                  <div key={label} className="sx-compare-file" onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setDragging(false);
+                    const dropped = e.dataTransfer.files[0];
+                    if (dropped && !reading && !busy) void openFile(dropped, isTemplate);
+                  }}>
+                    <span className="min-w-0"><strong>{label}</strong><span className="block truncate">{file?.name ?? "Drop an Excel file here"}</span></span>
+                    <button type="button" className="ss-btn ss-btn-outlined" onClick={choose} disabled={reading || busy} aria-label={`Choose ${label.toLowerCase()} workbook`}>{file ? "Replace" : "Choose file"}</button>
+                  </div>
+                ))}
+                {comparison && <p className="sx-compare-message">{comparison.steps.length ? `${comparison.addedCells.toLocaleString()} new ${comparison.addedCells === 1 ? "cell" : "cells"} · ${comparison.changedCells.toLocaleString()} changed existing ${comparison.changedCells === 1 ? "cell" : "cells"}` : "The completed workbook has no changes to sync."}</p>}
+                {(compareError || fileError) && <p className="sx-compare-message sx-upload-error" role="alert">{compareError ?? fileError}</p>}
+              </section>
+            )}
+            {view && shownBook && (!comparing || !!focusedJob || !!comparison) ? (
               <>
-                <SheetGrid key={`${focusedJob?.id ?? "draft"}-${safeTab}`} wb={shownBook} view={view} selected={selected} onSelect={setSelected} follow={following} label={`${shownBook.sheets[safeTab].name} sheet`} />
+                {baseline ? (
+                  <div className="sx-compare-grids">
+                    <section aria-label="Template preview">
+                      <h2>Template</h2>
+                      {templateView ? <SheetGrid key={safeTab} wb={baseline} view={templateView} selected={selected} onSelect={setSelected} label={`Template ${templateView.sheet.name} sheet`} /> : <p className="sx-empty-text p-4">This tab will be added.</p>}
+                    </section>
+                    <section aria-label="Sync preview">
+                      <h2>{step == null ? "After sync" : "Sync preview"}</h2>
+                      <SheetGrid key={safeTab} wb={shownBook} view={view} selected={selected} onSelect={setSelected} follow={following} label={`${shownBook.sheets[safeTab].name} sheet`} />
+                    </section>
+                  </div>
+                ) : <SheetGrid key={`${focusedJob?.id ?? "draft"}-${safeTab}`} wb={shownBook} view={view} selected={selected} onSelect={setSelected} follow={following} label={`${shownBook.sheets[safeTab].name} sheet`} />}
                 <div className="sx-tabbar" role="tablist" aria-label="Sheets">
                   {tabs.filter((t) => t.exists).map((t) => (
                     <button key={t.index} type="button" role="tab" aria-selected={t.index === safeTab} className="sx-sheet-tab" data-hidden={t.hidden || undefined} onClick={() => { setTab(t.index); setSelected({ r: 0, c: 0 }); }} title={t.hidden ? `${t.name} (hidden)` : t.name}>
@@ -329,6 +421,8 @@ export function SheetsWorkspace({ user, onSignOut, onReauth }: { user: HeaderUse
                   ? <p className="sx-empty-text">This sync&apos;s spreadsheet is no longer kept here. It is in your Drive: open it in Google Sheets.</p>
                   : <div className="h-8 w-8 animate-spin rounded-full border-[3px] border-[#d3e3fd] border-t-[#0b57d0]" role="status" aria-label="Loading" />}
               </div>
+            ) : comparing ? (
+              <div className="sx-empty"><p className="sx-empty-text">{reading ? "Reading the workbook…" : comparison ? "These workbooks contain the same data." : "Choose the template and completed workbook to preview the sync."}</p></div>
             ) : (
               <div className="sx-empty">
                 <div className="sx-upload" data-dragging={dragging || undefined}>
@@ -352,7 +446,7 @@ export function SheetsWorkspace({ user, onSignOut, onReauth }: { user: HeaderUse
               <JobPanel job={focusedJob} now={now} steps={live?.steps ?? null} sections={live?.sections ?? null} workbook={live?.workbook ?? null}
                 onPause={() => { void jobAction("pause", focusedJob.id); }} onResume={() => { void jobAction("resume", focusedJob.id); }} onCancel={() => { void jobAction("cancel", focusedJob.id); }} onDismiss={() => { void dismissJob(focusedJob.id); }} />
             ) : (
-              <DraftPanel workbook={workbook} stats={stats} plan={plan} settings={settings} onSettings={setSettings} step={step} playing={playing} onTogglePlay={togglePlay} onScrub={scrub}
+              <DraftPanel workbook={targetBook} stats={stats} plan={plan} settings={settings} compare={comparing} onSettings={setSettings} step={step} playing={playing} onTogglePlay={togglePlay} onScrub={scrub}
                 onJump={(section) => { scrub(section.at + 1); setTab(section.sheet); }} onPick={pickFile} reading={reading} fileError={workbook ? fileError : null} startError={startError} busy={busy} />
             )}
           </aside>

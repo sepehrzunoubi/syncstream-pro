@@ -1,6 +1,7 @@
 import { Redis } from "@upstash/redis";
 import { randomBytes } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
+import { readRedisParts, writeRedisParts } from "./redis-parts";
 import { seal, unseal } from "./secret";
 import type { DripAction, StreamEvent } from "./drip-engine";
 import type { DocListState, RichFormat } from "./rich-text";
@@ -40,6 +41,8 @@ export interface SyncPlan {
 
 export interface SheetPlanData {
   workbook: Workbook;
+  /** The template already present when a comparison begins. */
+  baseline?: Workbook;
   steps: Step[];
   units: number[];
   sections: PlanSection[];
@@ -267,6 +270,7 @@ export function isTerminal(status: JobStatus): boolean {
 const TTL_SECONDS = 7 * 24 * 3600;
 const JOB_PREFIX = "syncjob:";
 const PLAN_PREFIX = "syncplan:";
+const PLAN_PARTS_PREFIX = "syncplanparts:";
 const CONTEXT_PREFIX = "syncctx:";
 const USER_JOBS_PREFIX = "userjobs:";
 const LOCK_PREFIX = "synclock:";
@@ -316,11 +320,12 @@ export interface SyncStore {
 }
 
 /**
- * Upstash takes at most 1 MB in one request, and a plan or context is stored in one. They are
- * stored packed (gzip, then base64, under `z`): a sync's actions and text shrink 3 to 5 times.
+ * Upstash takes at most 1 MB in one request. Plans and contexts are packed using gzip and base64.
+ * A large spreadsheet plan is split across several bounded requests.
  */
 export const MAX_STORED_JSON = 950_000;
 interface Packed { z: string }
+interface PlanParts { version: string; count: number }
 
 export function packValue(value: unknown): Packed {
   return { z: gzipSync(Buffer.from(JSON.stringify(value), "utf8")).toString("base64") };
@@ -347,13 +352,27 @@ function createRedisStore(redis: Redis): SyncStore {
     async setJob(job) {
       await redis.set(JOB_PREFIX + job.id, { ...job, accessToken: seal(job.accessToken), refreshToken: seal(job.refreshToken) }, { ex: TTL_SECONDS });
       // The plan and context live as long as the job does
-      await Promise.all([redis.expire(PLAN_PREFIX + job.id, TTL_SECONDS), redis.expire(CONTEXT_PREFIX + job.id, TTL_SECONDS)]);
+      await Promise.all([
+        redis.expire(PLAN_PREFIX + job.id, TTL_SECONDS),
+        redis.expire(CONTEXT_PREFIX + job.id, TTL_SECONDS),
+        ...(job.kind === "sheet" ? [redis.expire(PLAN_PARTS_PREFIX + job.id, TTL_SECONDS)] : []),
+      ]);
     },
     async getPlan(id) {
-      return unpackValue<SyncPlan>(await redis.get(PLAN_PREFIX + id));
+      const stored = await redis.get<Packed | SyncPlan | PlanParts>(PLAN_PREFIX + id);
+      if (!stored || !("version" in stored)) return unpackValue<SyncPlan>(stored);
+      const value = await readRedisParts(redis, PLAN_PARTS_PREFIX + id, stored.version, stored.count);
+      return value == null ? null : unpackValue<SyncPlan>({ z: value });
     },
     async setPlan(plan) {
-      await redis.set(PLAN_PREFIX + plan.id, packValue(plan), { ex: TTL_SECONDS });
+      const packed = packValue(plan);
+      if (!plan.sheet || packed.z.length + 8 <= MAX_STORED_JSON) {
+        await redis.set(PLAN_PREFIX + plan.id, packed, { ex: TTL_SECONDS });
+        return;
+      }
+      const version = randomBytes(12).toString("base64url");
+      const count = await writeRedisParts(redis, PLAN_PARTS_PREFIX + plan.id, version, packed.z, TTL_SECONDS);
+      await redis.set(PLAN_PREFIX + plan.id, { version, count }, { ex: TTL_SECONDS });
     },
     async getContext(id) {
       return unpackValue<SyncContext>(await redis.get(CONTEXT_PREFIX + id));
@@ -362,7 +381,7 @@ function createRedisStore(redis: Redis): SyncStore {
       await redis.set(CONTEXT_PREFIX + id, packValue(context), { ex: TTL_SECONDS });
     },
     async deleteJob(id) {
-      await redis.del(JOB_PREFIX + id, PLAN_PREFIX + id, CONTEXT_PREFIX + id, LOCK_PREFIX + id, KICK_PREFIX + id, CONTROL_PREFIX + id, BREAKS_PREFIX + id);
+      await redis.del(JOB_PREFIX + id, PLAN_PREFIX + id, PLAN_PARTS_PREFIX + id, CONTEXT_PREFIX + id, LOCK_PREFIX + id, KICK_PREFIX + id, CONTROL_PREFIX + id, BREAKS_PREFIX + id);
     },
     async addUserJob(userId, id) {
       await redis.sadd(USER_JOBS_PREFIX + userId, id);

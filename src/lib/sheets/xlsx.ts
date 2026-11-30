@@ -30,7 +30,7 @@ export class XlsxError extends Error {
 /** The largest file read */
 export const MAX_XLSX_BYTES = 12 * 1024 * 1024;
 /** Cells (with a value or a look) a workbook may have */
-export const MAX_CELLS = 150_000;
+export const MAX_CELLS = 500_000;
 export const MAX_SHEETS = 60;
 
 const MESSAGES: Record<XlsxErrorCode, string> = {

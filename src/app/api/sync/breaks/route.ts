@@ -26,6 +26,7 @@ export const POST = withRoute(async (req: NextRequest) => {
   const loaded = await loadOwnedJob(req, typeof body.jobId === "string" ? body.jobId : null);
   if (loaded instanceof NextResponse) return loaded;
   const { user, job } = loaded;
+  if (job.kind === "sheet") return NextResponse.json({ error: "Spreadsheet breaks are set before the sync starts." }, { status: 400 });
   const limited = await rateLimited(req, "sync.breaks", { max: 120, windowMs: 60_000, userId: user.userId });
   if (limited) return limited;
 

@@ -26,11 +26,12 @@ export type Step =
   /** Type these cells (one, as a rule), each index into the sheet's cells */
   | { k: "type"; s: number; cells: number[] }
   /** Fill a formula from the cell before into these, or paste a block of values */
-  | { k: "fill" | "paste"; s: number; cells: number[] }
+  | { k: "fill"; s: number; cells: number[] }
+  | { k: "paste"; s: number; cells: number[]; notesOnly?: true }
   /** One part of the look of style `v`, applied to these ranges */
-  | { k: "fmt"; s: number; a: Aspect; v: number; rects: Rect[] }
+  | { k: "fmt"; s: number; a: Aspect; v: number; rects: Rect[]; clear?: true }
   /** Part of a cell's text given its own look, or the cell's link */
-  | { k: "runs"; s: number; cell: number }
+  | { k: "runs"; s: number; cell: number; clear?: true }
   | { k: "merge"; s: number; rects: Rect[] }
   /** Rows ("r") or columns ("c") resized, or hidden */
   | { k: "size"; s: number; d: "c" | "r"; from: number; to: number; px: number }
@@ -386,17 +387,19 @@ export function stepRequests(wb: Workbook, step: Step, existing?: Existing): She
       return [{ repeatCell: { range, cell: { userEnteredFormat: format }, fields } }];
     }
     case "type": case "fill": case "paste": {
+      if (step.k === "paste" && step.notesOnly) return cellRequests(sheet, step.cells, "note", (c) => c.note ? { note: c.note } : {});
       const withNote = step.cells.some((i) => sheet.cells[i]?.note);
       return cellRequests(sheet, step.cells, withNote ? "userEnteredValue,note" : "userEnteredValue", typedData);
     }
     case "fmt": {
       const style = wb.styles[step.v];
-      if (!style || !hasAspect(style, step.a)) return [];
-      const cell = { userEnteredFormat: aspectFormat(style, step.a) };
+      if (!step.clear && (!style || !hasAspect(style, step.a))) return [];
+      const cell = step.clear ? {} : { userEnteredFormat: aspectFormat(style, step.a) };
       return step.rects.map((rect) => ({ repeatCell: { range: gridRange(id, rect), cell, fields: MASK[step.a] } }));
     }
     case "runs": {
       const cell = sheet.cells[step.cell];
+      if (step.clear) return cellRequests(sheet, [step.cell], "textFormatRuns", () => ({}));
       if (!cell || (!cell.runs?.length && !cell.link)) return [];
       return cellRequests(sheet, [step.cell], "textFormatRuns", (c) => ({ textFormatRuns: textRuns(wb, c) }));
     }
@@ -468,7 +471,7 @@ export function stepLabel(wb: Workbook, step: Step): string {
     case "band": return `Formatting ${dims(step.d, step.from, step.to)}`;
     case "type": { const c = sheet?.cells[step.cells[0]]; return c?.f != null ? `Writing the formula in ${span(step.cells)}` : `Typing ${span(step.cells)}`; }
     case "fill": return `Filling ${span(step.cells)}`;
-    case "paste": return `Pasting ${span(step.cells)}`;
+    case "paste": return `${step.notesOnly ? "Updating notes in" : "Pasting"} ${span(step.cells)}`;
     case "fmt": return `${ASPECT_WORDS[step.a]} on ${ranges(step.rects)}`;
     case "runs": return `Formatting text in ${at(step.cell)}`;
     case "merge": return `Merging ${ranges(step.rects)}`;

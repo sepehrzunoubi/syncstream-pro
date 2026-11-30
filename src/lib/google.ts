@@ -1,4 +1,5 @@
 import { google, type docs_v1, type sheets_v4 } from "googleapis";
+import { Readable } from "node:stream";
 import type { Existing, SheetsRequest } from "./sheets/steps";
 import { indexedText } from "./doc-import";
 import { log } from "./log";
@@ -482,6 +483,34 @@ export async function createSpreadsheet(accessToken: string, title: string, time
     fields: "spreadsheetId,properties.title",
   });
   return { id: res.data.spreadsheetId!, name: res.data.properties?.title || title };
+}
+
+/** Let Drive convert the original template so its first revision already contains the workbook. */
+export async function importSpreadsheet(accessToken: string, title: string, bytes: Uint8Array): Promise<{ id: string; name: string }> {
+  const client = getOAuth2Client();
+  client.setCredentials({ access_token: accessToken });
+  const drive = google.drive({ version: "v3", auth: client, timeout: 35_000 });
+  const { data } = await drive.files.create({
+    requestBody: { name: title, mimeType: "application/vnd.google-apps.spreadsheet" },
+    media: {
+      mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      body: Readable.from([bytes]),
+    },
+    fields: "id,name",
+  });
+  if (!data.id) throw new Error("Google did not return the imported spreadsheet ID.");
+  return { id: data.id, name: data.name ?? title };
+}
+
+/** IDs are assigned by Google when an Excel template is imported. */
+export async function getSpreadsheetTabs(accessToken: string, spreadsheetId: string): Promise<Map<string, number>> {
+  const sheets = sheetsClient(accessToken);
+  const { data } = await withRetry(() => sheets.spreadsheets.get({ spreadsheetId, fields: "sheets.properties(sheetId,title)" }));
+  const tabs = new Map<string, number>();
+  for (const { properties } of data.sheets ?? []) {
+    if (properties?.title != null && properties.sheetId != null) tabs.set(properties.title, properties.sheetId);
+  }
+  return tabs;
 }
 
 /** One atomic spreadsheets.batchUpdate */

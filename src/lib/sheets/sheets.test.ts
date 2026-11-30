@@ -6,6 +6,7 @@ import { formulaSignature, precedents, shiftFormula, toSheetsFormula, tokenize, 
 import { cellName, hasContent, parseCellName, parseRange, typedText, type Cell, type Sheet, type Workbook } from "./model";
 import { coverRects, planSteps } from "./order";
 import { buildSheetPlan, MIN_STEP_MS } from "./plan";
+import { buildSheetComparePlan, compareWorkbooks } from "./compare";
 import { needsCheck, numberFormatType, stepRequests, type Step } from "./steps";
 import { parseWorkbook } from "./validate";
 import { buildTimeline, finalView, viewAt } from "./timeline";
@@ -390,9 +391,10 @@ test("what a step touches is where the page looks", () => {
 
 // ── The runner ─────────────────────────────────────────────────────────────
 
-function sheetJob(wb: Workbook, seed = 3): { plan: SyncPlan; job: SyncJob } {
-  const p = buildSheetPlan(wb, { seed });
-  const plan: SyncPlan = { id: "job1", userId: "u1", documentId: "sheet1", actions: p.actions, totalChars: p.totalUnits, totalMs: p.totalMs, breaks: [], seed, createdAt: 0, sheet: { workbook: wb, steps: p.steps, units: p.units, sections: p.sections } };
+function sheetJob(wb: Workbook, seed = 3, baseline?: Workbook): { plan: SyncPlan; job: SyncJob } {
+  const comparison = baseline ? compareWorkbooks(baseline, wb) : null;
+  const p = comparison ? buildSheetComparePlan(comparison, { seed }) : buildSheetPlan(wb, { seed });
+  const plan: SyncPlan = { id: "job1", userId: "u1", documentId: "sheet1", actions: p.actions, totalChars: p.totalUnits, totalMs: p.totalMs, breaks: [], seed, createdAt: 0, sheet: { workbook: comparison?.workbook ?? wb, baseline: comparison?.baseline, steps: p.steps, units: p.units, sections: p.sections } };
   const job: SyncJob = {
     id: "job1", userId: "u1", documentId: "sheet1", documentName: "Test", kind: "sheet", status: "pending", createdAt: 0, startAt: 0, currentAction: 0, totalActions: p.actions.length, charsSent: 0, totalChars: p.totalUnits,
     typoSubStep: 0, typoCharsInDoc: 0, generation: 0, failures: 0, accessToken: "t", refreshToken: "r", activity: "Queued", wpm: 0, baselineWordCount: 0, breaks: [], completedBreaks: [], lastUpdate: 0,
@@ -401,11 +403,11 @@ function sheetJob(wb: Workbook, seed = 3): { plan: SyncPlan; job: SyncJob } {
 }
 
 /** Run a job to its end through the queue, on a clock that jumps instead of waiting */
-async function runToEnd(wb: Workbook, tamper?: (doc: StubSpreadsheet, calls: { n: number }, requests: Record<string, unknown>[]) => Error | null) {
+async function runToEnd(wb: Workbook, tamper?: (doc: StubSpreadsheet, calls: { n: number }, requests: Record<string, unknown>[]) => Error | null, baseline?: Workbook) {
   const clock = { t: 1_000_000 };
   const store = withHistory(createMemoryStore(() => clock.t));
-  const doc = new StubSpreadsheet();
-  const { plan, job } = sheetJob(wb);
+  const doc = baseline ? build(baseline, planSteps(baseline).steps) : new StubSpreadsheet();
+  const { plan, job } = sheetJob(wb, 3, baseline);
   await store.setPlan(plan);
   await store.setJob(job);
   const calls = { n: 0 };
@@ -460,6 +462,19 @@ test("a step whose reply was lost, or that failed outright, is sent again and ch
   assert.equal(outcome, "done");
   assert.deepEqual(differences(wb, doc), []);
   assert.ok(calls.n > 10);
+});
+
+test("a comparison stops on a rejected edit instead of skipping changes", async () => {
+  const base = book([{ name: "One", cells: { A1: 1 } }]);
+  const wb = book([{ name: "One", cells: { A1: 1, B1: 2 } }]);
+  const refused = Object.assign(new Error("rejected edit"), { code: 400 });
+  const { outcome, job, doc, calls } = await runToEnd(wb, () => refused, base);
+  assert.equal(outcome, "error");
+  assert.equal(job.currentAction, 0);
+  assert.equal(job.refused, undefined);
+  assert.equal(calls.n, 1);
+  assert.match(job.error ?? "", /rejected edit 1/);
+  assert.deepEqual(differences(base, doc), []);
 });
 
 test("a tab whose add was answered by an error after it landed isn't added twice", async () => {

@@ -4,14 +4,14 @@ import React from "react";
 import { Coffee, ExternalLink, FileSpreadsheet, Pause, Play, Shuffle, Table2, Upload } from "lucide-react";
 import type { PublicJob } from "@/lib/sync-store";
 import type { Workbook, WorkbookStats } from "@/lib/sheets/model";
-import type { SheetBreak, SheetPlan } from "@/lib/sheets/plan";
+import { MAX_SHEET_TARGET_MINUTES, type SheetBreak, type SheetPlan } from "@/lib/sheets/plan";
 import type { PlanSection } from "@/lib/sheets/order";
 import { stepLabel, type Step } from "@/lib/sheets/steps";
 import { formatClock, formatCountdown, formatSpan } from "@/lib/format";
 import { isActive, progressOf, statusLine } from "../workspace/job-status";
 import { Menu, MenuItem } from "../workspace/menu";
 
-export interface SheetSettings { targetMinutes: number | null; startInMinutes: number; seed: number; breaks: SheetBreak[] }
+export interface SheetSettings { targetMinutes: number | null; startInMinutes: number; seed: number; breaks: SheetBreak[]; autoBreaks?: boolean }
 
 const DURATION_OPTIONS: (number | null)[] = [null, 15, 30, 45, 60, 90, 120, 180, 240, 360, 480, 720, 1440];
 const START_OPTIONS = [0, 5, 10, 15, 30, 60, 120, 180, 360, 720];
@@ -85,29 +85,32 @@ export function SyncList({ jobs, focusedJobId, onFocus, onDismiss, onNew, hasDra
 export function DraftPanel(p: {
   workbook: Workbook | null; stats: WorkbookStats | null; plan: SheetPlan | null; settings: SheetSettings; onSettings: (s: SheetSettings) => void;
   step: number | null; playing: boolean; onTogglePlay: () => void; onScrub: (to: number | null) => void; onJump: (s: PlanSection) => void;
-  onPick: () => void; reading: boolean; fileError: string | null; startError: string | null; busy: boolean;
+  onPick: () => void; reading: boolean; fileError: string | null; startError: string | null; busy: boolean; compare?: boolean;
 }) {
   const { workbook, stats, plan, settings } = p;
   const times = React.useMemo(() => (plan ? stepTimes(plan) : []), [plan]);
+  const [customTime, setCustomTime] = React.useState(false);
+  const useCustomTime = customTime || !DURATION_OPTIONS.includes(settings.targetMinutes);
   if (!workbook || !plan || !stats) {
     return (
       <div className="flex flex-col gap-3 px-5 pt-4">
         <h2 className="text-[16px] font-medium leading-6">Sync settings</h2>
-        <p className="text-[14px] leading-5 text-[var(--ss-text-2)]">Upload a workbook to see how long its sync takes and the order it is built in.</p>
-        <ul className="sx-carries">
+        <p className="text-[14px] leading-5 text-[var(--ss-text-2)]">{p.compare ? "Choose both workbooks to plan the sync and place breaks." : "Upload a workbook to see how long its sync takes and the order it is built in."}</p>
+        {!p.compare && <ul className="sx-carries">
           <li>Values and formulas, each formula written only once the cells it reads are in</li>
           <li>Fonts, sizes, colours, fills, borders, number formats, alignment and wrapping</li>
           <li>Merged cells, column widths, row heights, frozen panes, hidden rows and columns</li>
           <li>Every sheet of the workbook, notes, links, dropdowns, conditional formatting</li>
-        </ul>
+        </ul>}
       </div>
     );
   }
   const startAt = Date.now() + settings.startInMinutes * 60_000;
   const shown = p.step ?? plan.steps.length;
   const away = plan.steps.filter((s) => s.k === "pause").length;
-  const breakOf = (section: number) => settings.breaks.find((b) => b.section === section);
-  const setBreak = (section: number, minutes: number | null) => p.onSettings({ ...settings, breaks: [...settings.breaks.filter((b) => b.section !== section), ...(minutes ? [{ section, minutes }] : [])].sort((a, b) => a.section - b.section) });
+  const breaks = settings.autoBreaks ? plan.breaks ?? [] : settings.breaks;
+  const breakOf = (section: number) => breaks.find((b) => b.section === section);
+  const setBreak = (section: number, minutes: number | null) => p.onSettings({ ...settings, autoBreaks: false, breaks: [...breaks.filter((b) => b.section !== section), ...(minutes ? [{ section, minutes }] : [])].sort((a, b) => a.section - b.section) });
   const current = p.step != null && p.step > 0 ? plan.steps[p.step - 1] : null;
   return (
     <div className="flex flex-col gap-4 px-5 pt-4">
@@ -121,7 +124,7 @@ export function DraftPanel(p: {
             {stats.sheets} {stats.sheets === 1 ? "sheet" : "sheets"} · {stats.cells.toLocaleString()} {stats.cells === 1 ? "cell" : "cells"} · {stats.formulas.toLocaleString()} {stats.formulas === 1 ? "formula" : "formulas"}
           </div>
         </div>
-        <button type="button" className="ss-link-btn text-[13px]" onClick={p.onPick} disabled={p.reading}>Replace</button>
+        {!p.compare && <button type="button" className="ss-link-btn text-[13px]" onClick={p.onPick} disabled={p.reading}>Replace</button>}
       </section>
       {p.fileError && <p role="alert" className="rounded-lg bg-[#fce8e6] p-3 text-[13px] leading-5 text-[#8c1d18]">{p.fileError}</p>}
       {workbook.warnings.length > 0 && (
@@ -132,9 +135,25 @@ export function DraftPanel(p: {
 
       <div>
         <label className="ss-field-label" htmlFor="sx-duration">Total time</label>
-        <select id="sx-duration" className="ss-select" disabled={p.busy} value={settings.targetMinutes ?? ""} onChange={(e) => p.onSettings({ ...settings, targetMinutes: e.target.value === "" ? null : Number(e.target.value) })}>
+        <select id="sx-duration" className="ss-select" disabled={p.busy} value={useCustomTime ? "custom" : settings.targetMinutes ?? ""} onChange={(e) => {
+          const value = e.target.value;
+          setCustomTime(value === "custom");
+          p.onSettings({ ...settings, targetMinutes: value === "custom" ? settings.targetMinutes ?? 180 : value === "" ? null : Number(value) });
+        }}>
           {DURATION_OPTIONS.map((m) => <option key={m ?? "auto"} value={m ?? ""}>{m == null ? "Natural pace" : formatSpan(m)}</option>)}
+          <option value="custom">Custom</option>
         </select>
+        {useCustomTime && (
+          <label className="mt-2 flex items-center gap-2 text-[13px]">
+            <input type="number" className="ss-select w-28" min={1} max={MAX_SHEET_TARGET_MINUTES} step={1} disabled={p.busy} aria-label="Total time in minutes"
+              defaultValue={settings.targetMinutes ?? 180} onBlur={(e) => {
+                const minutes = Math.max(1, Math.min(MAX_SHEET_TARGET_MINUTES, Math.round(e.target.valueAsNumber || settings.targetMinutes || 180)));
+                e.target.value = String(minutes);
+                p.onSettings({ ...settings, targetMinutes: minutes });
+              }} />
+            minutes
+          </label>
+        )}
         <p className="ss-field-help">
           {settings.targetMinutes == null ? "Typed and formatted at a person's pace, with a pause before each new section."
             : plan.totalMs > plan.naturalMs + 60_000 ? "The rest of the time is spent away from the sheet, between sections."
@@ -161,7 +180,7 @@ export function DraftPanel(p: {
           </button>
         </div>
         <dl className="mt-3 grid grid-cols-3 gap-2">
-          {([["Steps", plan.steps.length - away], ["Formulas", stats.formulas], [settings.breaks.length ? "Breaks" : "Times away", away]] as const).map(([label, value]) => (
+          {([["Steps", plan.steps.length - away], ["Formulas", stats.formulas], [breaks.length ? "Breaks" : "Times away", away]] as const).map(([label, value]) => (
             <div key={label} className="flex flex-col-reverse">
               <dt className="text-[12px] leading-4 text-[var(--ss-text-2)]">{label}</dt>
               <dd className="text-[16px] leading-6 tabular-nums">{value.toLocaleString()}</dd>
@@ -176,6 +195,12 @@ export function DraftPanel(p: {
       </section>
 
       <section aria-label="Build order">
+        {p.compare && (
+          <label className="mb-2 flex items-center gap-2 text-[13px]">
+            <input type="checkbox" checked={!!settings.autoBreaks} disabled={p.busy} onChange={(e) => p.onSettings({ ...settings, autoBreaks: e.target.checked, breaks: e.target.checked ? [] : breaks })} />
+            Automatic breaks between sections
+          </label>
+        )}
         <div className="flex items-center justify-between">
           <h3 className="ss-field-label mb-0" title="Sections in the order they are built. The cup adds a break before one.">How it will be built</h3>
           <button type="button" className="ss-btn ss-btn-text h-8" onClick={p.onTogglePlay} aria-pressed={p.playing} data-testid="sx-play">
@@ -187,7 +212,7 @@ export function DraftPanel(p: {
           onChange={(e) => { const v = Number(e.target.value); p.onScrub(v >= plan.steps.length ? null : v); }} />
         <p className="ss-field-help mt-1" data-testid="sx-step">
           {p.step == null ? "The finished sheet. Drag to see it at any point of the sync."
-            : p.step === 0 ? "Before the first step: an empty Google Sheet."
+            : p.step === 0 ? p.compare ? "Before the first step, the sheet shows the template." : "Before the first step: an empty Google Sheet."
             : `Step ${p.step.toLocaleString()} of ${plan.steps.length.toLocaleString()}, ${formatSpan(times[p.step] / 60_000)} in: ${current ? stepLabel(workbook, current) : ""}`}
         </p>
         <ol className="sx-sections">

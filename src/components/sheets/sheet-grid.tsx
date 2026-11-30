@@ -96,11 +96,11 @@ const Region = React.memo(function Region({ scene, r0, r1, c0, c1, selection }: 
   const texts: React.ReactNode[] = [];
   const lines: React.ReactNode[] = [];
   const shows = (i: number): boolean => {
-    const cell = sheet.cells[i];
+    const cell = view.cellAt(i);
     if (cell.spill) { const a = cellAt.get(cellKey(cell.spill[0], cell.spill[1])); return a != null && view.typed(a); }
     return view.typed(i);
   };
-  const hasText = (i: number): boolean => { const cell = sheet.cells[i]; return shows(i) && (cell.e != null || (cell.v != null && cell.v !== "")); };
+  const hasText = (i: number): boolean => { const cell = view.cellAt(i); return shows(i) && (cell.e != null || (cell.v != null && cell.v !== "")); };
 
   if (!view.hideGridlines) {
     const x0 = cols.offsets[c0], x1 = cols.offsets[c1 + 1], y0 = rows.offsets[r0], y1 = rows.offsets[r1 + 1];
@@ -134,7 +134,7 @@ const Region = React.memo(function Region({ scene, r0, r1, c0, c1, selection }: 
     const span = rowSpans.get(r);
     if (!span || !rows.sizes[r]) continue;
     for (let i = span[0]; i < span[1]; i++) {
-      const cell = sheet.cells[i];
+      const cell = view.cellAt(i);
       const c = cell.c;
       if (c >= sheet.colCount) continue;
       const merge = mergeOf.get(cellKey(r, c));
@@ -168,7 +168,7 @@ const Region = React.memo(function Region({ scene, r0, r1, c0, c1, selection }: 
       if (!anchor || !cols.sizes[c]) continue;
       const fill = cssColor(wb, look?.fill ?? style?.fill);
       if (fill && !merge) fills.push(<div key={`f${i}`} className="sx-fill" style={{ left, top, width, height, background: fill }} />);
-      if (cell.note && view.typed(i)) lines.push(<div key={`n${i}`} className="sx-note" style={{ left: left + width - 8, top }} title={cell.note} />);
+      if (cell.note) lines.push(<div key={`n${i}`} className="sx-note" style={{ left: left + width - 8, top }} title={cell.note} />);
       // A filter's first row carries its buttons
       const f = view.filter;
       if (f && r === f[0] && c >= f[1] && c <= f[3] && width > 22) lines.push(<div key={`q${i}`} className="sx-filter-btn" style={{ left: left + width - 19, top: top + Math.max(1, height - 19) }} aria-hidden="true" />);

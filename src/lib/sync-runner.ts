@@ -350,8 +350,9 @@ export async function runJobWindow(
         return { outcome: "retry", job: toPublicJob(merged) };
       }
     }
+    const rejectedComparison = status === 400 && readPlan?.sheet?.baseline != null;
     merged.failures = (merged.failures ?? 0) + 1;
-    if (merged.failures <= MAX_FAILURES) {
+    if (!rejectedComparison && merged.failures <= MAX_FAILURES) {
       const delaySec = 15 * merged.failures;
       merged.activity = `Retrying after a ${productOf(merged)} error (attempt ${merged.failures} of ${MAX_FAILURES})`;
       merged.nextActionAt = undefined;
@@ -363,7 +364,9 @@ export async function runJobWindow(
       return { outcome: "retry", job: toPublicJob(merged) };
     }
     merged.status = "error";
-    merged.error = status === 429 ? `${productOf(merged)} kept refusing because of its usage quota. Resume the sync later.` : status === 400 ? (merged.kind === "sheet" ? "Google Sheets rejected an edit: a tab this sync writes into may have been deleted or renamed. Resume to try again from where it stopped." : "Google Docs rejected an edit. Resume to try again from where it stopped.") : message;
+    merged.error = rejectedComparison
+      ? `Google Sheets rejected edit ${merged.currentAction + 1}. The comparison stopped at that edit.`
+      : status === 429 ? `${productOf(merged)} kept refusing because of its usage quota. Resume the sync later.` : status === 400 ? (merged.kind === "sheet" ? "Google Sheets rejected an edit: a tab this sync writes into may have been deleted or renamed. Resume to try again from where it stopped." : "Google Docs rejected an edit. Resume to try again from where it stopped.") : message;
     merged.activity = "Error";
     merged.finishedAt = now();
     merged.accessToken = "";
@@ -553,7 +556,7 @@ class Context {
       } catch (err) {
         // Google refused the batch as written (400). One bad edit shouldn't end the sync: each is sent
         // on its own, the refused ones are left out and noted, and the rest of the step lands.
-        if (errorStatus(err) !== 400 || isLostSheet(err)) throw err;
+        if (data.baseline || errorStatus(err) !== 400 || isLostSheet(err)) throw err;
         let refused = 0;
         let reason = err;
         if (requests.length === 1) refused = 1;
